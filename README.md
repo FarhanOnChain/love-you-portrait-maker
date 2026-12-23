@@ -6,7 +6,7 @@ Zoom in and the portrait dissolves into phrases; zoom out and the face
 emerges. Made only with code.
 
 **Live demo:** <!-- TODO: replace with your deployed URL, e.g. https://your-project.vercel.app -->
-`https://YOUR-PROJECT.vercel.app`
+`https://ilyportrait.vercel.app/`
 
 ![demo](demo.gif) <!-- TODO: drop a demo.gif / screenshot in the repo root, or delete this line -->
 
