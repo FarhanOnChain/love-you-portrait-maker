@@ -18,9 +18,19 @@
   #stage { position:fixed; inset:0; touch-action:none; cursor:grab; }
   #stage.dragging { cursor:grabbing; }
   canvas { display:block; width:100%; height:100%; }
+  #gl { position:absolute; inset:0; z-index:0; }
+  #cv { position:absolute; inset:0; z-index:1; }
+  /* living light sweep: GPU-composited CSS, zero canvas redraws */
+  #sweep { display:none; position:absolute; inset:-25%; pointer-events:none; z-index:1;
+           background:linear-gradient(105deg, transparent 42%,
+             rgba(255,224,190,.06) 50%, transparent 58%);
+           mix-blend-mode:screen; transform:translateX(-55%); z-index:2;
+           animation:sweep 11s ease-in-out infinite alternate; }
+  @keyframes sweep { to { transform:translateX(55%); } }
+  body.lowend #sweep { display:none; }
+  @media (prefers-reduced-motion: reduce){ #sweep{ display:none; } }
 
-  .glass { background:rgba(18,14,18,.68); border:1px solid rgba(196,168,150,.38);
-           backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+  .glass { background:rgba(18,14,18,.86); border:1px solid rgba(196,168,150,.38);
            box-shadow:0 8px 32px rgba(0,0,0,.55); }
 
   /* search */
@@ -47,7 +57,7 @@
               display:flex; flex-direction:column; gap:8px; }
   #controls button { width:38px; height:38px; border-radius:50%; border:1px solid rgba(196,168,150,.4);
                      background:rgba(18,14,18,.66); color:#f0e6da; font-size:18px; line-height:1;
-                     cursor:pointer; backdrop-filter:blur(8px); }
+                     cursor:pointer; }
   #controls button:active { background:rgba(165,25,45,.55); }
 
   #name { position:fixed; left:0; right:0; bottom:max(12px, env(safe-area-inset-bottom));
@@ -58,7 +68,7 @@
           background:linear-gradient(to top, rgba(5,4,6,.72), rgba(5,4,6,0)); }
 
   #tip { position:fixed; z-index:7; pointer-events:none; opacity:0; transition:opacity .15s;
-         transform:translate(-50%,-140%); white-space:nowrap; padding:6px 12px; border-radius:999px;
+         transform:translate(-50%,-320%); white-space:nowrap; padding:6px 12px; border-radius:999px;
          font-size:12.5px; color:#f6f0ea; }
   #tip b { color:#e9c46a; font-weight:600; }
 
@@ -88,6 +98,7 @@
   body:not(.generated) #controls, body:not(.generated) #actions,
   body:not(.generated) #name { display:none; }
   body.generated #landing { display:none; }
+  body:not(.generated) #sweep { display:none; }
   #landing { position:fixed; inset:0; z-index:8; overflow-y:auto;
              display:flex; align-items:center; justify-content:center;
              padding:28px 18px calc(28px + env(safe-area-inset-bottom));
@@ -179,7 +190,7 @@
 </style>
 </head>
 <body>
-<div id="stage"><canvas id="cv"></canvas></div>
+<div id="stage"><canvas id="gl"></canvas><canvas id="cv"></canvas><div id="sweep"></div></div>
 
 
 <div id="landing">
@@ -252,7 +263,8 @@
    ~23,000 characters of "I love you" in 52 languages, each coloured from
    the portrait pixel under it. Damped 60fps camera (target + smoothing),
    one-click fly-to presets, phrase search with highlight + next/prev,
-   language filter, hover glow, autoplay tour. No headline text. */
+   language filter, hover pop (still words; the phrase under the cursor
+   scales up with glow while neighbours dim and push away), autoplay. */
 
 const LANGS = [
   ["English","I love you"],["French","Je t'aime"],["Spanish","Te amo"],
@@ -275,8 +287,8 @@ const LANGS = [
   ["Korean","사랑해"],["Thai","ฉันรักเธอ"]
 ]; // 52
 
-const W=1080, H=1080, FONT_PX=6.4, ROW=6.6;
-const MOSAIC_FONT='700 '+FONT_PX+'px "Noto Sans","Helvetica Neue",Arial,sans-serif';
+const W=1080, H=1080, FONT_PX=4.7, ROW=5.0;
+const MOSAIC_FONT='600 '+FONT_PX+'px "Noto Sans","Noto Sans Bengali","Noto Sans Devanagari","Noto Naskh Arabic","Noto Sans Hebrew","Noto Sans Thai","Noto Sans CJK SC","Helvetica Neue",Arial,sans-serif';
 let currentUsername="";
 
 let seed=52;
@@ -288,6 +300,7 @@ const norm=s=>s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const smooth=(a,b,x)=>{ const t=clamp((x-a)/(b-a),0,1); return t*t*(3-2*t); };
 const easeInOut=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+const easeOutBack=t=>{ const c=1.70158,u=t-1; return 1+(c+1)*u*u*u+c*u*u; };
 
 const stage=document.getElementById('stage'), cv=document.getElementById('cv');
 const ctx=cv.getContext('2d');
@@ -299,10 +312,24 @@ const autoBtn={classList:{add(){},remove(){}},textContent:'',onclick:null}; // p
 langEl.innerHTML='<option value="-1">Languages</option>'+
   LANGS.map((l,i)=>'<option value="'+i+'">'+l[0]+'</option>').join('');
 
-let vw=0, vh=0, dpr=1, fitScale=1, glowBg=null;
-let rowSegs=[];      // per-row merged same-colour text runs (fast live draw)
-let rowChars=[];     // per-row chars (hover / highlight redraw)
-let phrases=[];      // {lang,x0,x1,y,chars:[...]} searchable instances
+let vw=0, vh=0, dpr=1, dprCap=2, fitScale=1;
+let rowPhrases=[];   // per-row whole phrases (shaping-safe live draw)
+const LOWEND=((navigator.hardwareConcurrency||8)<=4)||
+  ((navigator.deviceMemory||8)<=4)||
+  !!(navigator.connection&&navigator.connection.saveData);
+if (LOWEND) document.body.classList.add('lowend');
+let liveTile=null, liveTileKey='', liveTileAt=0; // crisp text, rendered once settled
+let phrases=[];      // searchable instances (two wrapped copies per row pattern)
+let toneCanvas=null, atlasCanvas=null, rowCount=0;
+const SEG=540;       // row pattern width in world units, repeats twice across
+let flowTime=0, mouseWorld={x:-9999,y:-9999}, mouseStr=0, mouseStrTarget=0;
+const rowOffset=()=>0;                 // words are STILL — no streaming
+function phraseX(p){ return p.x0; }    // a phrase never leaves its place
+let phrasesByRow=[];                   // both wrapped copies, for picking
+let mosaicUsername='';                 // sprinkled @handle watermark phrases
+const phraseText=p=>p.text||LANGS[p.lang][1];
+const phraseLang=p=>p.isUser?'username':LANGS[p.lang][0];
+let popPhrase=null, popT=0, popNeighbours=[], popScaleAt=0;
 let bitmap=null, underlay=null, ready=false;
 
 /* camera: rendered `cam` chases `tgt` with frame-rate-independent damping */
@@ -320,59 +347,93 @@ function clampTgt(){
   tgt.cy=clamp(tgt.cy,-H*0.15,H*1.15);
 }
 function resize(){
-  dpr=Math.min(window.devicePixelRatio||1,2);
   vw=stage.clientWidth; vh=stage.clientHeight;
+  // cap total canvas pixels: fill-rate is the bottleneck on weak GPUs
+  const budget=LOWEND?520000:950000; // shader fills every pixel each frame
+  dpr=clamp(Math.min(window.devicePixelRatio||1,dprCap,
+    Math.sqrt(budget/Math.max(vw*vh,1))),0.7,2);
   cv.width=Math.round(vw*dpr); cv.height=Math.round(vh*dpr);
+  const glc=document.getElementById('gl');
+  glc.width=cv.width; glc.height=cv.height;
+  if (window.__glResize) window.__glResize();
   const oldFit=fitScale;
   fitScale=Math.min(vw/W,vh/H);
   if (ready && Math.abs(tgt.scale-oldFit)<0.002 && !fly){
     tgt.scale=fitScale; cam.scale=fitScale;
   }
-  glowBg=document.createElement('canvas');
-  glowBg.width=Math.max(2,vw>>1); glowBg.height=Math.max(2,vh>>1);
-  const g=glowBg.getContext('2d');
-  const vg=g.createRadialGradient(glowBg.width/2,glowBg.height/2,0,
-    glowBg.width/2,glowBg.height/2,Math.max(glowBg.width,glowBg.height)*0.72);
-  vg.addColorStop(0,'rgba(90,18,34,0.20)'); vg.addColorStop(1,'rgba(0,0,0,0)');
-  g.fillStyle=vg; g.fillRect(0,0,glowBg.width,glowBg.height);
+  invalidate();
 }
 window.addEventListener('resize',resize);
 
-/* ---------- build mosaic ---------- */
-function build(img){
+/* ---------- build mosaic v3 ----------
+   Dense continuous rows of WHOLE phrases (never split into characters, so
+   Bengali/Hindi/Arabic shaping stays correct). Each phrase is painted once
+   with a horizontal gradient sampled from the pixels under it, so colour
+   and brightness track the picture per-position while the script remains
+   intact. No subject cut-out holes: backdrop rows are drawn near-black,
+   dark hair/suit stay dark — luminance is faithful like the reference. */
+function build(img,username){
+  mosaicUsername=(username||'').trim().replace(/^@+/,'').replace(/\s+/g,'').slice(0,30);
+  const userText=mosaicUsername?'@'+mosaicUsername:'';
   const sc=document.createElement('canvas'); sc.width=W; sc.height=H;
   const sctx=sc.getContext('2d',{willReadFrequently:true});
   const iw=img.width||img.naturalWidth, ih=img.height||img.naturalHeight;
   const csc=Math.max(W/iw,H/ih), sw=W/csc, sh=H/csc;
   sctx.drawImage(img,(iw-sw)/2,(ih-sh)*0.32,sw,sh,0,0,W,H);
   const px=sctx.getImageData(0,0,W,H).data;
+  // blurred copy for local-contrast (unsharp) detail
+  const bc=document.createElement('canvas'); bc.width=180; bc.height=180;
+  bc.getContext('2d').drawImage(sc,0,0,180,180);
+  const bc2=document.createElement('canvas'); bc2.width=W; bc2.height=H;
+  const bctx2=bc2.getContext('2d',{willReadFrequently:true});
+  bctx2.imageSmoothingEnabled=true;
+  bctx2.drawImage(bc,0,0,W,H);
+  const blurPx=bctx2.getImageData(0,0,W,H).data;
+
   const lum=new Float32Array(W*H), subject=new Uint8Array(W*H);
   for (let i=0;i<W*H;i++){
     const r=px[i*4],g=px[i*4+1],b=px[i*4+2];
-    lum[i]=(r+g+b)/3;
+    lum[i]=0.2126*r+0.7152*g+0.0722*b;
     subject[i]=(r>26&&g<60&&b<42&&r>2.1*g+14)?0:1; // backdrop only, no oval mask
-  }
-  const lifted=new Uint8ClampedArray(W*H*3);
-  for (let i=0;i<W*H;i++){
-    const L=lum[i], target=46+209*Math.pow(Math.min(L,255)/255,0.52);
-    const ratio=target/Math.max(L,1);
-    for (let k=0;k<3;k++) lifted[i*3+k]=px[i*4+k]*ratio*0.82+target*0.18;
   }
   const edge=new Float32Array(W*H);
   for (let y=1;y<H-1;y++) for (let x=1;x<W-1;x++){
     const i=y*W+x;
-    edge[i]=Math.min(1,(Math.abs(lum[i+1]-lum[i-1])+Math.abs(lum[i+W]-lum[i-W]))/92);
+    edge[i]=Math.min(1,(Math.abs(lum[i+2]-lum[i-2])+Math.abs(lum[i+2*W]-lum[i-2*W]))/130);
   }
-  const subjectAt=(x,y)=>{ x|=0;y|=0;
-    return (x<0||y<0||x>=W||y>=H)?0:subject[y*W+x]; };
+  // tone-mapped colour per pixel: faithful luminance, moderated saturation,
+  // edge darkening + unsharp detail so features survive at thumbnail size
+  const tone=new Uint8ClampedArray(W*H*3);
+  for (let i=0;i<W*H;i++){
+    const r=px[i*4],g=px[i*4+1],b=px[i*4+2], L=lum[i];
+    let t;
+    if (!subject[i]) t=6+L*0.06;                       // backdrop: near-black
+    else t=16+242*Math.pow(Math.min(L,255)/255,0.60);  // lift shadows a touch
+    const blurL=0.2126*blurPx[i*4]+0.7152*blurPx[i*4+1]+0.0722*blurPx[i*4+2];
+    t*=1+clamp((L-blurL)/110,-0.32,0.42);              // local contrast
+    t*=1-0.52*edge[i];                                 // keep eyes/brows/lines
+    const scale=Math.min(t/Math.max(L,1),2.4);
+    const sat=subject[i]?0.65:0.15;                    // colour, not neon scatter
+    tone[i*3]  =t*(1-sat)+r*scale*sat;
+    tone[i*3+1]=t*(1-sat)+g*scale*sat;
+    tone[i*3+2]=t*(1-sat)+b*scale*sat;
+  }
+  const colorAt=(x,y)=>{
+    x=clamp(x|0,0,W-1); y=clamp(y|0,0,H-1);
+    const i=(y*W+x)*3;
+    return 'rgb('+tone[i]+','+tone[i+1]+','+tone[i+2]+')';
+  };
 
+  // faint blurred underlay fills the hairline gaps between glyphs (kept low
+  // so the portrait is still visibly made of letters)
   const uc=document.createElement('canvas'); uc.width=W; uc.height=H;
   const uctx=uc.getContext('2d'), uimg=uctx.createImageData(W,H);
   for (let i=0;i<W*H;i++){
-    uimg.data[i*4]=lifted[i*3]; uimg.data[i*4+1]=lifted[i*3+1];
-    uimg.data[i*4+2]=lifted[i*3+2]; uimg.data[i*4+3]=subject[i]?255:0;
+    uimg.data[i*4]=tone[i*3]; uimg.data[i*4+1]=tone[i*3+1];
+    uimg.data[i*4+2]=tone[i*3+2]; uimg.data[i*4+3]=255;
   }
   uctx.putImageData(uimg,0,0);
+  toneCanvas=uc;
   const small=document.createElement('canvas'); small.width=216; small.height=216;
   small.getContext('2d').drawImage(uc,0,0,216,216);
   underlay=document.createElement('canvas'); underlay.width=W; underlay.height=H;
@@ -380,70 +441,93 @@ function build(img){
 
   const meas=document.createElement('canvas').getContext('2d');
   meas.font=MOSAIC_FONT;
-  const charW=new Map();
-  const widthOf=ch=>{ let w=charW.get(ch);
-    if(w===undefined){ w=meas.measureText(ch).width; charW.set(ch,w);} return w; };
+  try{ meas.letterSpacing='-0.15px'; }catch(_){}
+  const phraseW=LANGS.map(l=>meas.measureText(l[1]).width);
+  const userW=userText?meas.measureText(userText).width:0;
+  let sinceUser=40+((rand()*40)|0), userCount=0;
 
-  rowSegs=[]; rowChars=[]; phrases=[];
-  for (let y=2;y<H-ROW;y+=ROW){
-    const segs=[], chars=[];
-    let x=-rand()*30, seg=null;
-    const pushChar=(cx,ch,c)=>{
-      chars.push({x:cx,y:y,ch:ch,c:c});
-      if (seg && seg.c===c && Math.abs(seg.x+seg.w-cx)<0.6){
-        seg.text+=ch; seg.w+=widthOf(ch);
-      } else { seg={x:cx,y:y,text:ch,c:c,w:widthOf(ch)}; segs.push(seg); }
-    };
-    while (x<W){
-      const li=(rand()*LANGS.length)|0, phrase=LANGS[li][1];
-      let cx=x, drawn=0, total=0; const pchars=[];
-      for (const ch of phrase){
-        const chw=Math.max(widthOf(ch),ch===' '?2.2:0);
-        if (ch!==' '&&chw>0){
-          total++;
-          const sx=cx+chw/2, sy=y+ROW/2;
-          const cov=(subjectAt(sx,sy)+subjectAt(sx-2,sy)+subjectAt(sx+2,sy)
-                    +subjectAt(sx,sy-2)+subjectAt(sx,sy+2))/5;
-          if (cov>0.22){
-            const i=(sy|0)*W+(sx|0);
-            let r=lifted[i*3],g=lifted[i*3+1],b=lifted[i*3+2];
-            const mn=Math.min(r,g,b);
-            r=mn+(r-mn)*1.25; g=mn+(g-mn)*1.25; b=mn+(b-mn)*1.25;
-            const mx=Math.max(r,g,b);
-            if (mx<118){ const f=118/Math.max(mx,1); r*=f;g*=f;b*=f; }
-            const dk=1-0.72*Math.min(1,edge[i]*1.7);
-            const q=v=>clamp(Math.round(v*dk/4)*4,0,255);
-            const c='rgb('+q(r)+','+q(g)+','+q(b)+')';
-            pushChar(cx,ch,c);
-            pchars.push(chars[chars.length-1]);
-            drawn++;
-          } else seg=null;
-        } else if (ch===' ' && seg){ seg.text+=' '; seg.w+=chw; }
-        cx+=chw;
-      }
-      if (drawn>=3 && drawn>=total*0.4){
-        const inst={lang:li,x0:x,x1:cx,y:y,chars:pchars};
-        pchars.forEach(c=>c.phrase=inst);
+  rowPhrases=[]; phrases=[]; phrasesByRow=[]; liveTile=null; liveTileKey='';
+  popPhrase=null; popT=0; popNeighbours=[];
+  rowCount=0;
+  for (let y=1;y<H-ROW+2;y+=ROW) rowCount++;
+  let ri=0;
+  for (let y=1;y<H-ROW+2;y+=ROW,ri++){
+    const row=[];
+    let x=-rand()*20;
+    while (x<SEG){
+      const li=(rand()*LANGS.length)|0;
+      /* sparse @username watermark sprinkled between phrases (~1%),
+         like @arpita_techai in the reference; integrated, same tone */
+      const isUser=!!userText&&sinceUser>34&&rand()<0.016;
+      if (isUser){ sinceUser=0; userCount++; } else sinceUser++;
+      const w=isUser?userW:phraseW[li];
+      const scy=clamp((y+ROW/2)|0,0,H-1);
+      for (let copy=0;copy<2;copy++){
+        const cx0=x+copy*SEG;
+        const scx=clamp((cx0+w/2)|0,0,W-1);
+        const inst={lang:isUser?-1:li,text:isUser?userText:null,isUser:isUser,
+                    x0:cx0,x1:cx0+w,y:y,row:ri,phase:rand()*6.283,
+                    grad:null,on:subject[scy*W+scx]===1,color:colorAt(scx,scy)};
         phrases.push(inst);
+        (phrasesByRow[ri]=phrasesByRow[ri]||[]).push(inst);
+        if (copy===0) row.push(inst);
       }
-      seg=null;
-      x=cx+3;
+      x+=w+1.7;                       // one hairline space, no scattered gaps
     }
-    rowSegs.push({y:y,segs:segs});
-    rowChars.push(chars);
+    rowPhrases.push(row);
+  }
+  /* text atlas: each row's phrase pattern painted once, whole phrases so
+     Bengali/Hindi/Arabic shaping stays intact. Words stay exactly where
+     they were painted; only the hovered phrase pops (2D overlay). */
+  const AS=3.2, AROW=16;
+  atlasCanvas=document.createElement('canvas');
+  atlasCanvas.width=Math.round(SEG*AS); atlasCanvas.height=rowCount*AROW;
+  const actx=atlasCanvas.getContext('2d');
+  actx.font='600 '+(FONT_PX*AS)+'px "Noto Sans","Noto Sans Bengali","Noto Sans Devanagari","Noto Naskh Arabic","Noto Sans Hebrew","Noto Sans Thai","Noto Sans CJK SC","Helvetica Neue",Arial,sans-serif';
+  actx.textBaseline='top'; actx.fillStyle='#fff';
+  try{ actx.letterSpacing=(-0.15*AS)+'px'; }catch(_){}
+  for (const row of rowPhrases) for (const p of row){
+    const ax=p.x0*AS, ay=p.row*AROW+0.5;
+    actx.fillText(phraseText(p),ax,ay);
+    actx.fillText(phraseText(p),ax-SEG*AS,ay); // wrap copies for tiling
+    actx.fillText(phraseText(p),ax+SEG*AS,ay);
   }
 
-  const SS=2.5;
+  // gradient for one phrase: colour stops sampled along its span
+  window.__phraseGradient=(gctx,p)=>{
+    if (p.grad) return p.grad;
+    const gr=gctx.createLinearGradient(p.x0,0,p.x1,0);
+    const stops=Math.max(2,Math.min(6,Math.round((p.x1-p.x0)/7)));
+    for (let s=0;s<=stops;s++){
+      const fx=p.x0+(p.x1-p.x0)*s/stops;
+      gr.addColorStop(s/stops,colorAt(fx,p.y+ROW/2));
+    }
+    p.grad=gr; return gr;
+  };
+
+  const SS=2;
   bitmap=document.createElement('canvas'); bitmap.width=W*SS; bitmap.height=H*SS;
   const bctx=bitmap.getContext('2d');
   bctx.scale(SS,SS); bctx.font=MOSAIC_FONT; bctx.textBaseline='top';
-  let last='';
-  for (const row of rowSegs) for (const s of row.segs){
-    if (s.c!==last){ bctx.fillStyle=s.c; last=s.c; }
-    bctx.fillText(s.text,s.x,s.y);
-    bctx.fillText(s.text,s.x+0.7,s.y);
+  try{ bctx.letterSpacing='-0.15px'; }catch(_){}
+  for (const p of phrases){
+    bctx.fillStyle=window.__phraseGradient(bctx,p);
+    bctx.fillText(phraseText(p),p.x0,p.y);
   }
-  ready=true;
+  // pre-composite background + underlay + letters into ONE bitmap, so a
+  // frame is a single drawImage instead of 30 band slices + gradients
+  const comp=document.createElement('canvas');
+  comp.width=W*SS; comp.height=H*SS;
+  const cctx=comp.getContext('2d');
+  cctx.fillStyle='#050406'; cctx.fillRect(0,0,W*SS,H*SS);
+  const vg=cctx.createRadialGradient(W*SS/2,H*SS/2,0,W*SS/2,H*SS/2,W*SS*0.72);
+  vg.addColorStop(0,'rgba(90,18,34,0.20)'); vg.addColorStop(1,'rgba(0,0,0,0)');
+  cctx.fillStyle=vg; cctx.fillRect(0,0,W*SS,H*SS);
+  cctx.globalAlpha=0.15; cctx.drawImage(underlay,0,0,W*SS,H*SS);
+  cctx.globalAlpha=1;    cctx.drawImage(bitmap,0,0);
+  bitmap=comp;
+  initGL();
+  ready=true; invalidate();
 }
 
 /* ---------- camera moves ---------- */
@@ -451,7 +535,7 @@ function flyTo(scale,cx,cy,dur){
   fly={t0:performance.now(),dur:dur||1400,
        from:{scale:cam.scale,cx:cam.cx,cy:cam.cy},
        to:{scale:clamp(scale,minScale(),maxScale()),cx:cx,cy:cy}};
-  tgt.scale=fly.to.scale; tgt.cx=cx; tgt.cy=cy; clampTgt();
+  tgt.scale=fly.to.scale; tgt.cx=cx; tgt.cy=cy; clampTgt(); schedule();
   fly.to={scale:tgt.scale,cx:tgt.cx,cy:tgt.cy};
   inertia=null;
 }
@@ -473,7 +557,7 @@ function zoomTargetAt(sx,sy,factor){
   const wx=tgt.cx+(sx-vw/2)/tgt.scale, wy=tgt.cy+(sy-vh/2)/tgt.scale;
   tgt.scale*=factor; clampTgt();
   tgt.cx=wx-(sx-vw/2)/tgt.scale; tgt.cy=wy-(sy-vh/2)/tgt.scale;
-  clampTgt();
+  clampTgt(); schedule();
 }
 function stopAuto(){
   if (!autoplay) return;
@@ -488,14 +572,15 @@ function runSearch(flyFirst){
   if (q || lf>=0){
     for (let i=0;i<phrases.length;i++){
       const p=phrases[i];
+      if (!p.on) continue; // never fly to a near-black backdrop phrase
       if (lf>=0 && p.lang!==lf) continue;
-      if (q && !(norm(LANGS[p.lang][1]).includes(q) || norm(LANGS[p.lang][0]).includes(q))) continue;
+      if (q && !(norm(phraseText(p)).includes(q) || norm(phraseLang(p)).includes(q))) continue;
       matches.push(i);
     }
   }
   matchIdx=matches.length?0:-1;
   countEl.textContent=matches.length?(matchIdx+1)+' / '+matches.length:(q||lf>=0?'0':'');
-  prevBtn.disabled=nextBtn.disabled=matches.length<2;
+  prevBtn.disabled=nextBtn.disabled=matches.length<2; invalidate();
   if (flyFirst && matches.length) gotoMatch(0);
 }
 function gotoMatch(i){
@@ -504,7 +589,7 @@ function gotoMatch(i){
   countEl.textContent=(matchIdx+1)+' / '+matches.length;
   const p=phrases[matches[matchIdx]];
   stopAuto(); clearPresetActive();
-  flyTo(3.6,(p.x0+p.x1)/2,p.y+ROW/2,1300);
+  flyTo(3.6,phraseX(p)+(p.x1-p.x0)/2,p.y+ROW/2,1300);
 }
 let searchDeb=null;
 qEl.addEventListener('input',()=>{ clearTimeout(searchDeb);
@@ -524,7 +609,7 @@ document.querySelectorAll('[data-preset-removed]').forEach(b=>{
 autoBtn.onclick=()=>{
   interacted=true;
   if (autoplay){ stopAuto(); return; }
-  autoplay=true; autoBtn.classList.add('active'); autoBtn.textContent='⏸ Auto';
+  autoplay=true; autoBtn.classList.add('active'); autoBtn.textContent='⏸ Auto'; schedule();
   autoStep=0; autoTimer=0;
 };
 const AUTO_TOUR=['full','face','eyes','words','face','full'];
@@ -544,59 +629,68 @@ window.addEventListener('keydown',e=>{
 stage.addEventListener('wheel',e=>{
   e.preventDefault(); manual();
   const unit=e.deltaMode===1?33:1;
-  zoomTargetAt(e.clientX,e.clientY,Math.exp(-e.deltaY*unit*0.0016));
+  const wp=stagePoint(e); zoomTargetAt(wp.x,wp.y,Math.exp(-e.deltaY*unit*0.0016));
 },{passive:false});
 
 const pointers=new Map();
 let pinchDist=0,lastTap=0,lastTapPos=null,dragMoved=0,lastMoveT=0,dragVel={x:0,y:0};
+function stagePoint(e){ // viewport coords -> stage-local coords
+  const r=stage.getBoundingClientRect();
+  return {x:e.clientX-r.left, y:e.clientY-r.top};
+}
 function worldAt(sx,sy){
   return {x:cam.cx+(sx-vw/2)/cam.scale, y:cam.cy+(sy-vh/2)/cam.scale};
 }
 function pickChar(sx,sy){
   if (!ready) return null;
   const w=worldAt(sx,sy);
-  const ri=Math.floor((w.y-2)/ROW);
-  let best=null,bd=1e9;
+  mouseWorld=w; mouseStrTarget=1;
+  if (w.x<0||w.x>W||w.y<0||w.y>H) return null;
+  const ri=Math.floor((w.y-1)/ROW);
+  let best=null, bestD=1e9;
   for (let r=ri-1;r<=ri+1;r++){
-    if (r<0||r>=rowChars.length) continue;
-    for (const c of rowChars[r]){
-      const d=Math.hypot(c.x+2-w.x,c.y+3-w.y);
-      if (d<bd){ bd=d; best=c; }
+    const row=phrasesByRow[r]; if (!row) continue;
+    for (const p of row){
+      if (w.x<p.x0-2||w.x>p.x1+2) continue;
+      const d=Math.abs(w.y-(p.y+ROW/2))+Math.max(0,p.x0-w.x,w.x-p.x1)*2;
+      if (d<bestD){ bestD=d; best=p; }
     }
   }
-  return bd<Math.max(9,14/cam.scale)?best:null;
+  return best?{x:best.x0,y:best.y,ch:phraseText(best),phrase:best}:null;
 }
 function showTip(c,sx,sy){
   if (c&&c.phrase){
-    tipEl.innerHTML='<b>'+LANGS[c.phrase.lang][1]+'</b> · '+LANGS[c.phrase.lang][0];
+    tipEl.innerHTML='<b>'+phraseText(c.phrase)+'</b> · '+phraseLang(c.phrase);
     tipEl.style.left=sx+'px'; tipEl.style.top=sy+'px'; tipEl.style.opacity=1;
   } else tipEl.style.opacity=0;
 }
 stage.addEventListener('pointerdown',e=>{
   stage.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  pointers.set(e.pointerId,stagePoint(e));
   dragMoved=0; dragVel={x:0,y:0}; lastMoveT=performance.now(); dragging=true;
   if (pointers.size===2){
     const p=[...pointers.values()];
     pinchDist=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);
   }
-  stage.classList.add('dragging'); tipEl.style.opacity=0;
+  stage.classList.add('dragging'); tipEl.style.opacity=0; schedule();
 });
 stage.addEventListener('pointermove',e=>{
   if (!pointers.has(e.pointerId)){           // hover (mouse, no button)
     if (e.pointerType==='mouse'){
-      hover=pickChar(e.clientX,e.clientY);
+      const hp=stagePoint(e);
+      const h2=pickChar(hp.x,hp.y);
+      if ((h2&&h2.phrase)!==(hover&&hover.phrase)){ hover=h2; invalidate(); }
       showTip(hover,e.clientX,e.clientY);
     }
     return;
   }
-  const prev=pointers.get(e.pointerId);
-  const dx=e.clientX-prev.x, dy=e.clientY-prev.y;
-  pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  const prev=pointers.get(e.pointerId), cur=stagePoint(e);
+  const dx=cur.x-prev.x, dy=cur.y-prev.y;
+  pointers.set(e.pointerId,cur);
   if (pointers.size===1){
     if (dx||dy){
       if (!interacted||fly||autoplay) manual(); else { fly=null; }
-      tgt.cx-=dx/tgt.scale; tgt.cy-=dy/tgt.scale; clampTgt();
+      tgt.cx-=dx/tgt.scale; tgt.cy-=dy/tgt.scale; clampTgt(); schedule();
       dragMoved+=Math.abs(dx)+Math.abs(dy);
       const now=performance.now(), dt=Math.max(now-lastMoveT,1);
       dragVel={x:-dx/tgt.scale/dt*1000,y:-dy/tgt.scale/dt*1000};
@@ -617,18 +711,19 @@ function endPointer(e){
   if (pointers.size===0){
     dragging=false; stage.classList.remove('dragging');
     if (wasSingle&&dragMoved<8){
-      hover=pickChar(e.clientX,e.clientY);
+      const sp=stagePoint(e);
+      hover=pickChar(sp.x,sp.y);
       showTip(hover,e.clientX,e.clientY);
       const now=performance.now();
       if (now-lastTap<320&&lastTapPos&&
-          Math.hypot(e.clientX-lastTapPos.x,e.clientY-lastTapPos.y)<44){
+          Math.hypot(sp.x-lastTapPos.x,sp.y-lastTapPos.y)<44){
         interacted=true; stopAuto(); tipEl.style.opacity=0;
         if (tgt.scale<fitScale*2.2){
-          const w=worldAt(e.clientX,e.clientY);
-          flyTo(Math.min(fitScale*8,3.6),w.x,w.y,1100);
-        } else goPreset('full',1100);
-        lastTap=0;
-      } else { lastTap=now; lastTapPos={x:e.clientX,y:e.clientY}; }
+          const w=worldAt(sp.x,sp.y); // world point under the tap
+          flyTo(Math.min(fitScale*8,3.6),w.x,w.y,1100); // centre on it
+        } else goPreset('full',1100); // second double-tap: back to fit
+        lastTap=0; lastTapPos=null;
+      } else { lastTap=now; lastTapPos=sp; }
     } else if (wasSingle&&(Math.abs(dragVel.x)+Math.abs(dragVel.y)>60)){
       inertia={x:dragVel.x,y:dragVel.y};
     }
@@ -636,16 +731,55 @@ function endPointer(e){
 }
 stage.addEventListener('pointerup',endPointer);
 stage.addEventListener('pointercancel',endPointer);
-stage.addEventListener('pointerleave',()=>{ hover=null; tipEl.style.opacity=0; });
+stage.addEventListener('pointerleave',e=>{
+  if (e.pointerType!=='mouse') return; // touch tap pop must stay after pointerup
+  if(hover){hover=null;invalidate();} tipEl.style.opacity=0; mouseStrTarget=0; });
 
-/* ---------- render loop (always running, draws only when needed) ---------- */
-let lastT=performance.now(), lastDrawn='';
+/* ---------- render loop: on-demand, zero frames when idle ---------- */
+let lastT=performance.now(), rafId=0, needsDraw=true, drawCount=0;
+let settledSince=0, tileTimer=0, drawEMA=16, lastDegrade=0;
+const REDUCED_MOTION=window.matchMedia&&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+function schedule(){ if(!rafId) rafId=requestAnimationFrame(loop); }
+function invalidate(){ needsDraw=true; schedule(); }
+const camSettled=()=>!fly&&!inertia&&
+  Math.abs(Math.log(tgt.scale/cam.scale))<0.0004&&
+  Math.abs(tgt.cx-cam.cx)<0.02&&Math.abs(tgt.cy-cam.cy)<0.02;
+/* mouse parallax via CSS transform (GPU), never a canvas redraw */
+let parQueued=false;
+stage.addEventListener('pointermove',e=>{
+  return; // parallax replaced by word-repel in the shader
+  if (e.pointerType!=='mouse'||dragging||LOWEND||REDUCED_MOTION||parQueued) return;
+  parQueued=true;
+  const cx=e.clientX, cy=e.clientY;
+  requestAnimationFrame(()=>{
+    parQueued=false;
+    const r=stage.getBoundingClientRect();
+    const x=clamp(((cx-r.left)/Math.max(r.width,1))*2-1,-1,1);
+    const y=clamp(((cy-r.top)/Math.max(r.height,1))*2-1,-1,1);
+    cv.style.transform='translate3d('+(x*5).toFixed(1)+'px,'+(y*4).toFixed(1)+'px,0) scale(1.02)';
+  });
+});
 function loop(now){
-  requestAnimationFrame(loop);
-  const dt=Math.min((now-lastT)/1000,0.05); lastT=now;
+  rafId=0;
+  const dt=Math.min((now-lastT)/1000,0.1); lastT=now;
   if (!ready) return;
+  mouseStr+=(mouseStrTarget-mouseStr)*(1-Math.exp(-8*dt));
+  /* hover pop: sync target phrase, animate scale in/out smoothly */
+  if (hover&&hover.phrase!==popPhrase){
+    popPhrase=hover.phrase; popT=Math.min(popT,0.22); buildPopNeighbours();
+  }
+  const popTarget=hover?1:0;
+  if (REDUCED_MOTION) popT=popTarget;
+  else if (Math.abs(popTarget-popT)>0.001)
+    popT+=(popTarget-popT)*(1-Math.exp(-15*dt));
+  if (Math.abs(popTarget-popT)<=0.001) popT=popTarget;
+  if (!hover&&popT===0) popPhrase=null;
+  const popAnimating=Math.abs(popTarget-popT)>0.001;
+  let moving=false;
 
   if (autoplay){
+    moving=true;
     autoTimer-=dt;
     if (autoTimer<=0){
       goPreset(AUTO_TOUR[autoStep%AUTO_TOUR.length],2400);
@@ -653,107 +787,310 @@ function loop(now){
     }
   }
   if (fly){
+    moving=true;
     const t=clamp((now-fly.t0)/fly.dur,0,1), e=easeInOut(t);
     cam.scale=Math.exp(Math.log(fly.from.scale)+
       (Math.log(fly.to.scale)-Math.log(fly.from.scale))*e);
     cam.cx=fly.from.cx+(fly.to.cx-fly.from.cx)*e;
     cam.cy=fly.from.cy+(fly.to.cy-fly.from.cy)*e;
-    if (t>=1) fly=null;
+    if (t>=1){ fly=null; cam.scale=tgt.scale; cam.cx=tgt.cx; cam.cy=tgt.cy; }
   } else {
     if (inertia){
+      moving=true;
       tgt.cx+=inertia.x*dt; tgt.cy+=inertia.y*dt; clampTgt();
       const f=Math.exp(-3.2*dt); inertia.x*=f; inertia.y*=f;
       if (Math.abs(inertia.x)+Math.abs(inertia.y)<8) inertia=null;
     }
-    const k=1-Math.exp(-(dragging?30:13)*dt);   // buttery chase, no jank
-    cam.scale=Math.exp(Math.log(cam.scale)+(Math.log(tgt.scale)-Math.log(cam.scale))*k);
-    cam.cx+=(tgt.cx-cam.cx)*k;
-    cam.cy+=(tgt.cy-cam.cy)*k;
-    if (Math.abs(Math.log(tgt.scale/cam.scale))<0.0004&&
-        Math.abs(tgt.cx-cam.cx)<0.02&&Math.abs(tgt.cy-cam.cy)<0.02){
-      cam.scale=tgt.scale; cam.cx=tgt.cx; cam.cy=tgt.cy;
+    if (!camSettled()){
+      moving=true;
+      const k=1-Math.exp(-(dragging?30:13)*dt);   // buttery chase, no jank
+      cam.scale=Math.exp(Math.log(cam.scale)+(Math.log(tgt.scale)-Math.log(cam.scale))*k);
+      cam.cx+=(tgt.cx-cam.cx)*k;
+      cam.cy+=(tgt.cy-cam.cy)*k;
+      if (camSettled()){ cam.scale=tgt.scale; cam.cx=tgt.cx; cam.cy=tgt.cy; }
     }
   }
+  if (moving||dragging) settledSince=0;
+  else if (!settledSince) settledSince=now;
 
-  const sig=[cam.scale.toFixed(5),cam.cx.toFixed(2),cam.cy.toFixed(2),
-             matchIdx,matches.length,hover?hover.x+','+hover.y:'',vw,vh].join('|');
-  const pulsing=matches.length&&matchIdx>=0;
-  if (sig===lastDrawn&&!pulsing) return;
-  lastDrawn=sig;
-  draw(now);
+  // crisp live text is rendered ONCE, after the camera settles deep-zoomed;
+  // while moving, the single bitmap carries the frame (smooth, slight soft)
+  const tileKey=[cam.scale.toFixed(4),cam.cx.toFixed(1),cam.cy.toFixed(1),
+                 vw,vh,dpr].join('|');
+  const wantTile=false; // shader text is crisp at every zoom
+  if (wantTile&&tileKey!==liveTileKey){
+    if (now-settledSince>90){ renderLiveTile(tileKey); needsDraw=true; }
+    else if (!tileTimer){
+      tileTimer=setTimeout(()=>{ tileTimer=0; invalidate(); },110);
+    }
+  }
+  const fading=liveTile&&tileKey===liveTileKey&&now-liveTileAt<190;
+
+  if (needsDraw||moving||dragging||fading||popAnimating){
+    needsDraw=false;
+    const d0=performance.now();
+    draw(now,tileKey);
+    drawCount++;
+    // adaptive quality: if frames are slow, step resolution down
+    drawEMA=drawEMA*0.9+dt*1000*0.1;
+    if (drawEMA>30&&dpr>0.75&&now-lastDegrade>1600){
+      lastDegrade=now; dprCap=Math.max(0.7,dpr-0.22); resize();
+    }
+  }
+  if (moving||dragging||fading||needsDraw||popAnimating) schedule();
+  // idle (incl. settled hover pop) costs nothing: zero frames
 }
-function draw(now){
+function renderLiveTile(tileKey){
+  const tile=document.createElement('canvas');
+  tile.width=Math.max(2,Math.round(vw*dpr));
+  tile.height=Math.max(2,Math.round(vh*dpr));
+  const g=tile.getContext('2d');
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.translate(vw/2,vh/2); g.scale(cam.scale,cam.scale); g.translate(-cam.cx,-cam.cy);
+  g.font=MOSAIC_FONT; g.textBaseline='top';
+  try{ g.letterSpacing='-0.15px'; }catch(_){}
+  const x0=cam.cx-vw/2/cam.scale-50, x1=cam.cx+vw/2/cam.scale+50;
+  const y0=cam.cy-vh/2/cam.scale-ROW*2, y1=cam.cy+vh/2/cam.scale+ROW*2;
+  for (const row of rowPhrases){
+    if (!row.length||row[0].y<y0||row[0].y>y1) continue;
+    for (const p of row){
+      if (p.x1<x0||p.x0>x1) continue;
+      g.fillStyle=window.__phraseGradient(g,p);
+      g.fillText(phraseText(p),p.x0,p.y); // whole phrase: correct shaping
+    }
+  }
+  liveTile=tile; liveTileKey=tileKey; liveTileAt=performance.now();
+}
+function draw(now,tileKey){
+  const glOK=drawGL();
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.clearRect(0,0,cv.width,cv.height);
   ctx.setTransform(dpr,0,0,dpr,0,0);
-  ctx.fillStyle='#050406'; ctx.fillRect(0,0,vw,vh);
-  if (glowBg) ctx.drawImage(glowBg,0,0,vw,vh);
-
+  if (!glOK){ // fallback: static bitmap portrait
+    ctx.fillStyle='#050406'; ctx.fillRect(0,0,vw,vh);
+  }
   ctx.translate(vw/2,vh/2); ctx.scale(cam.scale,cam.scale); ctx.translate(-cam.cx,-cam.cy);
-  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality='high';
-
-  const live=smooth(1.55,2.35,cam.scale);
-  if (live<1){
-    ctx.globalAlpha=0.30*(1-live*0.8);
-    ctx.drawImage(underlay,0,0,W,H);
-    ctx.globalAlpha=1-live;
+  if (!glOK){
+    ctx.imageSmoothingEnabled=true;
+    ctx.imageSmoothingQuality=(fly||dragging)?'low':'medium';
     ctx.drawImage(bitmap,0,0,W,H);
   }
-  if (live>0){
-    ctx.globalAlpha=live;
-    ctx.font=MOSAIC_FONT; ctx.textBaseline='top';
-    const x0=cam.cx-vw/2/cam.scale-40, x1=cam.cx+vw/2/cam.scale+40;
-    const y0=cam.cy-vh/2/cam.scale-ROW, y1=cam.cy+vh/2/cam.scale+ROW;
-    let last='';
-    for (const row of rowSegs){
-      if (row.y<y0||row.y>y1) continue;
-      for (const s of row.segs){
-        if (s.x+s.w<x0||s.x>x1) continue;
-        if (s.c!==last){ ctx.fillStyle=s.c; last=s.c; }
-        ctx.fillText(s.text,s.x,s.y);
-      }
-    }
-  }
-  ctx.globalAlpha=1;
 
-  /* search highlights */
+  if (liveTile&&tileKey===liveTileKey){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.globalAlpha=clamp((now-liveTileAt)/190,0,1);
+    ctx.drawImage(liveTile,0,0);
+    ctx.globalAlpha=1;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.translate(vw/2,vh/2); ctx.scale(cam.scale,cam.scale); ctx.translate(-cam.cx,-cam.cy);
+  }
+
+  /* search highlights (viewport-culled, static — no pulse redraws) */
   if (matches.length){
-    const pulse=0.65+0.35*Math.sin(now/280);
+    const x0=cam.cx-vw/2/cam.scale-60, x1=cam.cx+vw/2/cam.scale+60;
+    const y0=cam.cy-vh/2/cam.scale-60, y1=cam.cy+vh/2/cam.scale+60;
     ctx.lineWidth=Math.max(1.1/cam.scale,0.35);
+    ctx.strokeStyle='rgba(233,196,106,0.45)';
     const cap=Math.min(matches.length,500);
     for (let i=0;i<cap;i++){
       if (i===matchIdx) continue;
-      const p=phrases[matches[i]];
-      ctx.strokeStyle='rgba(233,196,106,0.4)';
-      ctx.strokeRect(p.x0-1.5,p.y-1,(p.x1-p.x0)+3,ROW+2);
+      const p=phrases[matches[i]], px=phraseX(p);
+      if (px+(p.x1-p.x0)<x0||px>x1||p.y<y0||p.y>y1) continue;
+      ctx.strokeRect(px-1.5,p.y-1,(p.x1-p.x0)+3,ROW+2);
     }
     const p=phrases[matches[matchIdx]];
     if (p){
-      ctx.fillStyle='rgba(233,196,106,'+(0.16*pulse)+')';
-      ctx.fillRect(p.x0-2,p.y-1.5,(p.x1-p.x0)+4,ROW+3);
-      ctx.strokeStyle='rgba(255,214,110,'+pulse+')';
+      const px=phraseX(p);
+      ctx.fillStyle='rgba(233,196,106,0.20)';
+      ctx.fillRect(px-2,p.y-1.5,(p.x1-p.x0)+4,ROW+3);
+      ctx.strokeStyle='rgba(255,214,110,0.95)';
       ctx.lineWidth=Math.max(1.8/cam.scale,0.5);
-      ctx.strokeRect(p.x0-2,p.y-1.5,(p.x1-p.x0)+4,ROW+3);
+      ctx.strokeRect(px-2,p.y-1.5,(p.x1-p.x0)+4,ROW+3);
       ctx.font=MOSAIC_FONT; ctx.textBaseline='top'; ctx.fillStyle='#fff3d6';
-      ctx.fillText(LANGS[p.lang][1],p.x0,p.y); // whole-string: correct script shaping
+      ctx.fillText(phraseText(p),px,p.y);
     }
   }
 
-  /* hover glow */
-  if (hover&&!dragging){
-    const r=Math.max(11/cam.scale,4.5);
-    const g=ctx.createRadialGradient(hover.x+2,hover.y+3,0,hover.x+2,hover.y+3,r);
-    g.addColorStop(0,'rgba(255,224,150,0.85)');
-    g.addColorStop(0.45,'rgba(233,196,106,0.35)');
-    g.addColorStop(1,'rgba(233,196,106,0)');
-    ctx.fillStyle=g;
-    ctx.beginPath(); ctx.arc(hover.x+2,hover.y+3,r,0,7); ctx.fill();
-    ctx.font=MOSAIC_FONT; ctx.textBaseline='top'; ctx.fillStyle='#ffffff';
-    ctx.fillText(hover.ch,hover.x,hover.y);
+  drawHoverPop();
+}
+
+/* ---------- hover pop ----------
+   Words are still. The phrase under the cursor/tap pops: scales up
+   smoothly with a slight overshoot, lifts, brightens pink-cream with
+   glow/shadow on a soft dark pill, while neighbours dim under a radial
+   veil and push away from it. Tooltip shows phrase + language. */
+function buildPopNeighbours(){
+  popNeighbours=[]; popScaleAt=cam.scale;
+  if (!popPhrase) return;
+  const p=popPhrase, cx=(p.x0+p.x1)/2, cy=p.y+ROW/2;
+  const R=130/cam.scale;                       // ~130 screen px radius
+  const r0=Math.max(0,Math.floor((cy-R)/ROW)), r1=Math.min(phrasesByRow.length-1,Math.ceil((cy+R)/ROW));
+  for (let r=r0;r<=r1;r++){
+    const row=phrasesByRow[r]; if (!row) continue;
+    for (const q of row){
+      if (q===p) continue;
+      const qx=(q.x0+q.x1)/2, qy=q.y+ROW/2;
+      const dx=qx-cx, dy=qy-cy, d=Math.hypot(dx,dy);
+      if (d<R&&d>0.01) popNeighbours.push({q,dx,dy,d});
+    }
   }
+  popNeighbours.sort((a,b)=>a.d-b.d);
+  if (popNeighbours.length>170) popNeighbours.length=170;
+}
+function drawHoverPop(){
+  if (!popPhrase||popT<=0.01||dragging) return;
+  if (Math.abs(Math.log(cam.scale/popScaleAt))>0.35) buildPopNeighbours();
+  const p=popPhrase, t=clamp(popT,0,1), e=easeOutBack(t);
+  const cx=(p.x0+p.x1)/2, cy=p.y+ROW/2, pw=p.x1-p.x0;
+  const R=150/cam.scale;
+  /* dim the neighbourhood (not the centre) */
+  const veil=ctx.createRadialGradient(cx,cy,0,cx,cy,R);
+  veil.addColorStop(0,'rgba(4,2,5,0)');
+  veil.addColorStop(0.30,'rgba(4,2,5,'+(0.16*t)+')');
+  veil.addColorStop(0.62,'rgba(4,2,5,'+(0.46*t)+')');
+  veil.addColorStop(1,'rgba(4,2,5,0)');
+  ctx.fillStyle=veil;
+  ctx.beginPath(); ctx.arc(cx,cy,R,0,7); ctx.fill();
+  /* neighbours push away, slightly ghosted */
+  if (popNeighbours.length){
+    ctx.font=MOSAIC_FONT; ctx.textBaseline='top';
+    for (const n of popNeighbours){
+      const dScreen=n.d*cam.scale;
+      const push=(15*t*Math.exp(-dScreen/72))/cam.scale;
+      ctx.globalAlpha=0.42*t;
+      ctx.fillStyle=n.q.color;
+      ctx.fillText(phraseText(n.q),
+        n.q.x0+(n.dx/n.d)*push, n.q.y+(n.dy/n.d)*push);
+    }
+    ctx.globalAlpha=1;
+  }
+  /* the popped phrase */
+  const baseScreenW=Math.max(pw*cam.scale,1);
+  const wantScreenW=clamp(baseScreenW*3.2,128,Math.min(268,vw*0.68));
+  const s=1+(wantScreenW/baseScreenW-1)*e;
+  const lift=(20*t)/cam.scale;
+  ctx.save();
+  ctx.translate(cx,cy-lift); ctx.scale(s,s); ctx.translate(-cx,-cy);
+  const padX=3.2, padY=1.15, rx=p.x0-padX, ry=p.y-padY+0.4;
+  const rw=pw+padX*2, rh=ROW+padY*2, rr=rh/2;
+  ctx.beginPath();
+  ctx.moveTo(rx+rr,ry);
+  ctx.arcTo(rx+rw,ry,rx+rw,ry+rh,rr); ctx.arcTo(rx+rw,ry+rh,rx,ry+rh,rr);
+  ctx.arcTo(rx,ry+rh,rx,ry,rr);       ctx.arcTo(rx,ry,rx+rw,ry,rr);
+  ctx.closePath();
+  ctx.fillStyle='rgba(12,4,10,'+(0.58*t)+')'; ctx.fill();
+  ctx.strokeStyle='rgba(255,130,165,'+(0.42*t)+')';
+  ctx.lineWidth=0.55; ctx.stroke();
+  ctx.font=MOSAIC_FONT; ctx.textBaseline='top';
+  const gr=ctx.createLinearGradient(p.x0,0,p.x1,0);
+  gr.addColorStop(0,'#fff6f8'); gr.addColorStop(0.55,'#ffc2d1');
+  gr.addColorStop(1,'#ff6f96');
+  ctx.shadowColor='rgba(255,45,95,'+(0.9*t)+')'; ctx.shadowBlur=16*t;
+  ctx.strokeStyle='rgba(70,0,24,'+(0.65*t)+')'; ctx.lineWidth=0.38;
+  ctx.strokeText(phraseText(p),p.x0,p.y);
+  ctx.fillStyle=gr;
+  ctx.fillText(phraseText(p),p.x0,p.y);
+  ctx.shadowBlur=0;
+  ctx.restore();
+}
+
+/* ---------- still-words shader ----------
+   The reel's mechanism: rows of tiny phrases are STILL, painted once
+   into an atlas; colour/brightness is sampled from the portrait at
+   each word's fixed position, so the face is accurate and the letters
+   never move. Interactivity is the hover pop (2D overlay above): the
+   phrase under the cursor scales up with glow, neighbours react.
+   One fullscreen fragment shader = GPU-cheap, no per-frame text. */
+let gl=null, glProg=null, glUni={}, glToneTex=null, glAtlasTex=null;
+function initGL(){
+  const glc=document.getElementById('gl');
+  try{ gl=glc.getContext('webgl',{antialias:false,alpha:false,
+    powerPreference:'high-performance'}); }catch(_){ gl=null; }
+  if (!gl) return;
+  const vs='attribute vec2 aPos; varying vec2 vPx;'+
+    'uniform vec2 uView; void main(){ vPx=(aPos*0.5+0.5)*uView;'+
+    ' gl_Position=vec4(aPos.x,-aPos.y,0.0,1.0); }';
+  const fs=[
+   'precision highp float;',
+   'varying vec2 vPx;',
+   'uniform sampler2D uTone; uniform sampler2D uAtlas;',
+   'uniform vec2 uView; uniform vec3 uCam; uniform vec2 uWorld;',
+   'uniform float uTime; uniform vec2 uMouse; uniform float uMouseStr;',
+   'uniform float uRows;',
+   'float hash(float n){ return fract(n*0.6180339887); }',
+   'void main(){',
+   '  vec2 world=uCam.yz+(vPx-uView*0.5)/uCam.x;',
+   '  vec3 bg=vec3(0.020,0.016,0.024);',
+   '  float vg=smoothstep(0.85,0.0,length((world-uWorld*0.5)/uWorld.x));',
+   '  bg+=vec3(0.055,0.012,0.02)*vg;',
+   '  if(world.x<0.0||world.y<0.0||world.x>uWorld.x||world.y>uWorld.y){',
+   '    gl_FragColor=vec4(bg,1.0); return; }',
+   '  float ROW=5.0;',
+   '  float row=floor((world.y-1.0)/ROW);',
+   '  float u=fract(world.x/540.0);',
+   '  float fracY=clamp((world.y-1.0-row*ROW)/ROW,0.0,1.0);',
+   '  float v=1.0-(row+fracY)/uRows;',
+   '  float a=texture2D(uAtlas,vec2(u,v)).a;',
+   '  vec3 tone=texture2D(uTone,vec2(world.x/uWorld.x,1.0-world.y/uWorld.y)).rgb;',
+   '  vec3 col=bg+tone*(0.13+1.02*a);',
+   '  gl_FragColor=vec4(col,1.0);',
+   '}'].join('\n');
+  function shader(type,src){
+    const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){
+      console.warn(gl.getShaderInfoLog(s)); return null; }
+    return s;
+  }
+  const v=shader(gl.VERTEX_SHADER,vs), f=shader(gl.FRAGMENT_SHADER,fs);
+  if(!v||!f){ gl=null; return; }
+  glProg=gl.createProgram();
+  gl.attachShader(glProg,v); gl.attachShader(glProg,f); gl.linkProgram(glProg);
+  if(!gl.getProgramParameter(glProg,gl.LINK_STATUS)){ gl=null; return; }
+  gl.useProgram(glProg);
+  const buf=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),
+    gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(glProg,'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  ['uView','uCam','uWorld','uTime','uMouse','uMouseStr','uRows','uTone','uAtlas']
+    .forEach(n=>glUni[n]=gl.getUniformLocation(glProg,n));
+  function tex(canvas,unit){
+    const t=gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0+unit);
+    gl.bindTexture(gl.TEXTURE_2D,t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    return t;
+  }
+  glToneTex=tex(toneCanvas,0);
+  glAtlasTex=tex(atlasCanvas,1);
+  gl.uniform1i(glUni.uTone,0); gl.uniform1i(glUni.uAtlas,1);
+  window.__glResize=()=>{ if(gl) gl.viewport(0,0,gl.canvas.width,gl.canvas.height); };
+  window.__glResize();
+}
+function drawGL(){
+  if (!gl||!glProg) return false;
+  gl.viewport(0,0,gl.canvas.width,gl.canvas.height);
+  gl.uniform2f(glUni.uView,vw,vh);
+  gl.uniform3f(glUni.uCam,cam.scale,cam.cx,cam.cy);
+  gl.uniform2f(glUni.uWorld,W,H);
+  gl.uniform1f(glUni.uTime,flowTime);
+  gl.uniform2f(glUni.uMouse,mouseWorld.x,mouseWorld.y);
+  gl.uniform1f(glUni.uMouseStr,mouseStr);
+  gl.uniform1f(glUni.uRows,rowCount);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  return true;
 }
 
 /* ---------- upload flow ---------- */
 resize();
-requestAnimationFrame(loop);
+schedule();
 const $=id=>document.getElementById(id);
 const dropEl=$('drop'), fileEl=$('file'), genBtn=$('generate'), errEl=$('err');
 const previewEl=$('preview'), userEl=$('username'), nameEl=$('name'), toastEl=$('toast');
@@ -825,8 +1162,8 @@ genBtn.addEventListener('click',async()=>{
       currentImageDataURL=c.toDataURL('image/jpeg',0.9);
     }
     seed=52;                                       // same layout every time
-    build(img);
     currentUsername=userEl.value.trim().replace(/^@+/,'').replace(/\s+/g,'').slice(0,30);
+    build(img,currentUsername);                    // @handle sprinkled in mosaic
     nameEl.textContent=currentUsername;
     nameEl.style.display=currentUsername?'':'none';
     document.body.classList.add('generated');
@@ -852,8 +1189,7 @@ $('download').addEventListener('click',()=>{
   const vg=g.createRadialGradient(540,540,60,540,540,760);
   vg.addColorStop(0,'rgba(90,18,34,0.28)'); vg.addColorStop(1,'rgba(0,0,0,0)');
   g.fillStyle=vg; g.fillRect(0,0,1080,1080);
-  g.globalAlpha=0.30; g.drawImage(underlay,0,0,1080,1080);
-  g.globalAlpha=1;    g.drawImage(bitmap,0,0,1080,1080);
+  g.drawImage(bitmap,0,0,1080,1080); // pre-composited bg+underlay+letters
   if (currentUsername){
     const fade=g.createLinearGradient(0,940,0,1080);
     fade.addColorStop(0,'rgba(5,4,6,0)'); fade.addColorStop(1,'rgba(5,4,6,0.78)');
@@ -944,7 +1280,7 @@ if (window.__EMBEDDED_PORTRAIT__ && window.__EMBEDDED_PORTRAIT__.image){
   const eimg=new Image();
   eimg.onload=()=>{
     seed=52;
-    build(eimg);
+    build(eimg,currentUsername);
     nameEl.textContent=currentUsername;
     nameEl.style.display=currentUsername?'':'none';
     document.body.classList.add('generated','embedded');
@@ -962,7 +1298,19 @@ window.__portrait={cam,tgt,goPreset,runSearch,gotoMatch,setFile,makeInteractiveH
   generate:()=>genBtn.click(),
   get generated(){return document.body.classList.contains('generated');},
   get matches(){return matches.length;},get matchIdx(){return matchIdx;},
-  get phrases(){return phrases.length;},get ready(){return ready;}};
+  get phrases(){return phrases.length;},get ready(){return ready;},
+  get draws(){return drawCount;},get dpr(){return dpr;},
+  get flowTime(){return flowTime;},set flowTime(v){flowTime=v;},
+  get glReady(){return !!gl;},phraseX,
+  get mouseStr(){return mouseStr;},
+  get hoverPhrase(){return hover?[phraseLang(hover.phrase),phraseText(hover.phrase)]:null;},
+  get popT(){return popT;},
+  get popPhrase(){return popPhrase?[phraseLang(popPhrase),phraseText(popPhrase)]:null;},
+  get popNeighbours(){return popNeighbours.length;},
+  get usernamePhrases(){return phrases.filter(p=>p.isUser).length;},
+  get mosaicUsername(){return mosaicUsername;},
+  findUsername(){ const p=phrases.find(p=>p.isUser&&p.on);
+    return p?{x:(p.x0+p.x1)/2,y:p.y+2.5,text:p.text}:null; }};
 </script>
 </body>
 </html>
