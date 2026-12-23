@@ -1,12 +1,12 @@
 # Till the letters become you
 
 Upload your pfp. It gets rebuilt from **"I love you" written thousands of
-times in 52 languages** — every letter coloured from the pixel underneath it.
+times in 52 languages** — in the photo's original colours — colour and brightness form the face.
 Zoom in and the portrait dissolves into phrases; zoom out and the face
 emerges. Made only with code.
 
 **Live demo:** <!-- TODO: replace with your deployed URL, e.g. https://your-project.vercel.app -->
-`https://ilyportrait.vercel.app/`
+`https://YOUR-PROJECT.vercel.app`
 
 ![demo](demo.gif) <!-- TODO: drop a demo.gif / screenshot in the repo root, or delete this line -->
 
@@ -14,33 +14,44 @@ emerges. Made only with code.
 
 - **Upload-only, private by design** — your picture is processed entirely in
   your browser. Nothing is uploaded to a server; there is no server.
+- **Cursor spot** — move your mouse (or tap) and phrases inside the radius magnify lens-style, glow warm, shine brighter and float gently, with a language tooltip.
 - **Interactive canvas portrait** — smooth damped zoom (mouse wheel, pinch,
   `+`/`−`, double-tap), drag to pan with inertia.
 - **Search** — type a word, phrase fragment, or language name (e.g. `amo`,
   `ich liebe`, `bengali`, ভালোবাসি). Matches highlight in gold and the
   camera flies to each one; step through with `‹ ›`, Enter, or arrow keys.
 - **Language filter** — all 52 languages in a dropdown.
-- **Hover / tap any letter** — tooltip shows the phrase and its language.
+- **Intro zoom** — starts on giant glowing words, pulls out to the full portrait.
 - **Square output** — pfps are square, so the portrait is too (1080×1080).
 - **Two downloads**
   - *Picture* — a 1080×1080 PNG of your portrait.
   - *Interactive* — a single self-contained HTML file with your portrait
     embedded; zoom and search work offline, forever, no hosting needed.
 - **Share** — one-tap share to X, copy-link, and remake with another picture.
-- Optional `@username` rendered in crimson at the bottom of the portrait.
+- Optional `@username` in the footer — and sprinkled in white, brighter
+  than the phrases around it, inside the dark areas of the portrait.
+  It lights up in the cursor spot too, and it's searchable. The footer
+  `@username` is clickable and opens `https://x.com/<username>` in a
+  new tab.
 
 ## How it works
 
 1. Your uploaded picture is drawn to an offscreen canvas and sampled
    pixel-by-pixel.
-2. Rows of "I love you" phrases (52 languages, Latin/Cyrillic/Greek/Hebrew/
-   Arabic/Bengali/Devanagari/CJK/Thai scripts) are laid over it —
-   roughly 23,000 characters. Each character takes the colour of the pixel
-   beneath it, with a brightness lift so dark hair/suits read on black and
-   edge-darkening so eyes, brows, nose and mouth survive.
-3. A camera (scale + centre) renders the mosaic: zoomed out it draws a
-   pre-rendered bitmap; as phrases become readable it crossfades to live
-   canvas text (viewport-culled), so deep zoom stays razor sharp.
+2. Tiny horizontal phrase rows are laid over it. Every phrase is measured
+   with `measureText` and placed with a fixed gap, so phrases never clash.
+   Each phrase is painted with a horizontal colour gradient (original photo colours) sampled
+   from the photo underneath it, tone-shaped so the background crushes
+   to black while skin, hair and clothes keep their colours. The composition matches the reel: headline on top with the
+   honest phrase count, pink serif line at the bottom, footer with
+   `@username`, and white username sprinkles sitting brighter inside the
+   dark areas of the portrait.
+3. The composition is pre-rendered once into a bitmap (one `drawImage` per
+   frame while zooming); zoomed in, visible phrases re-render as crisp
+   live text. Interactivity is the cursor spot — a subtle lens inside its radius:
+   phrases lift slightly in saturation/brightness, magnify gently
+   (1.28x max), float a touch and glow softly, with no colour wash;
+   a tooltip names the language under your cursor.
 4. The camera chases its target with frame-rate-independent exponential
    damping, which is what makes the zoom feel smooth instead of steppy.
 
@@ -105,11 +116,11 @@ community's slogan, and update the landing copy + share text to match.
 ### Other tweaks
 
 - **Colours / theme** — CSS variables and hex values in the `<style>` block
-  (background `#050406`, crimson accent `#d63452`).
+  (background `#000`, pink accent `#ff4d6d`).
 - **Credit line** — the `BY FarhanOnChain` byline in the landing card.
   Keeping a credit is appreciated (see below), but the MIT license lets you
   change it.
-- **Density** — `FONT_PX` / `ROW` constants control letter size and row
+- **Density** — `FONT` / `ROW` constants control letter size and row
   spacing. Smaller = denser mosaic, more phrases.
 - **Canvas size** — `W` / `H` constants (default square 1080×1080).
 - **Share text** — search for `make yours` in the script.
